@@ -49,13 +49,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var lowSpaceNotified = false
     private var isMenuOpen = false
+    private var lastStatusSeverity: StatusPresentation.Severity?
+    private var lastStatusTitle: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.migrateLegacyDefaults()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "Storage")
+            button.image = StatusBarAppearance.templateImage()
             button.imagePosition = .imageLeading
             button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         }
@@ -365,21 +367,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateStatusButton(with disk: DiskInfo) {
         guard let button = statusItem.button else { return }
         let title = StatusPresentation.title(for: disk, display: Prefs.display)
-        if button.title != title {
-            button.title = title
+        let severity = StatusPresentation.severity(
+            forAvailableBytes: disk.available,
+            warnBelowGB: Prefs.warnBelowGB
+        )
+        if lastStatusTitle == title, lastStatusSeverity == severity {
+            return
         }
-        let tint: NSColor?
-        switch StatusPresentation.severity(forAvailableBytes: disk.available, warnBelowGB: Prefs.warnBelowGB) {
-        case .critical:
-            tint = .systemRed
-        case .warning:
-            tint = .systemOrange
-        case .normal:
-            tint = nil
-        }
-        if button.contentTintColor != tint {
-            button.contentTintColor = tint
-        }
+        lastStatusTitle = title
+        lastStatusSeverity = severity
+        StatusBarAppearance.apply(to: button, title: title, severity: severity)
     }
 
     private func checkLowSpace(_ disk: DiskInfo) {
