@@ -40,73 +40,37 @@ enum SystemStats {
 
     private static var prevCPUTicks: CPUTicks?
 
-    /// How often to re-query Finder-style available space (includes purgeable).
-    /// `volumeAvailableCapacityForImportantUsage` goes through CacheDelete and
-    /// can cost tens to hundreds of milliseconds; doing that every 1s refresh
-    /// is what made the menu-bar item sit at 20–50% CPU.
-    private static let importantUsageMinInterval: TimeInterval = 10
-    private static var importantUsageCache: (available: Int64, free: Int64, at: Date)?
+    /// `mach_host_self()` adds a port reference on every call, so ask once.
+    private static let host = mach_host_self()
 
-    static func disk(refreshImportantUsage: Bool = false) -> DiskInfo? {
-        let url = URL(fileURLWithPath: "/")
-        let cheapKeys: Set<URLResourceKey> = [
-            .volumeNameKey,
-            .volumeTotalCapacityKey,
-            .volumeAvailableCapacityKey,
-        ]
-        let needsImportantUsage = refreshImportantUsage
-            || shouldRefreshImportantUsage(
-                lastRefreshed: importantUsageCache?.at,
-                now: Date(),
-                interval: importantUsageMinInterval
-            )
+    private static let startupURL = URL(fileURLWithPath: "/")
 
-        var keys = cheapKeys
-        if needsImportantUsage {
-            keys.insert(.volumeAvailableCapacityForImportantUsageKey)
-        }
-        guard let values = try? url.resourceValues(forKeys: keys),
-              let total = values.volumeTotalCapacity else { return nil }
-        let free = Int64(values.volumeAvailableCapacity ?? 0)
-
-        let available: Int64
-        if needsImportantUsage {
-            available = values.volumeAvailableCapacityForImportantUsage ?? free
-            importantUsageCache = (available, free, Date())
-        } else if let cache = importantUsageCache {
-            available = projectedAvailable(
-                lastAvailable: cache.available,
-                lastFree: cache.free,
-                currentFree: free
-            )
-        } else {
-            available = free
-        }
-
-        return DiskInfo(
-            volumeName: values.volumeName ?? "Macintosh HD",
+    /// Cheap startup-disk query, suitable for every refresh.
+    static func startupVolume() -> DiskSampler.Volume? {
+        // A URL caches its resource values, so drop them before reading again.
+        var url = startupURL
+        url.removeAllCachedResourceValues()
+        guard let values = try? url.resourceValues(forKeys: [
+            .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
+        ]), let total = values.volumeTotalCapacity else { return nil }
+        return DiskSampler.Volume(
+            name: values.volumeName ?? "Macintosh HD",
             total: Int64(total),
-            available: available,
-            free: free
+            free: Int64(values.volumeAvailableCapacity ?? 0)
         )
     }
 
-    /// True when there is no cache yet, or the last CacheDelete read is older than `interval`.
-    static func shouldRefreshImportantUsage(
-        lastRefreshed: Date?,
-        now: Date,
-        interval: TimeInterval
-    ) -> Bool {
-        guard let lastRefreshed else { return true }
-        return now.timeIntervalSince(lastRefreshed) >= interval
-    }
-
-    /// Carry the last purgeable estimate forward when only cheap free space has changed.
-    /// A large copy updates `free` immediately; purgeable space does not, so
-    /// `available ≈ free + lastPurgeable` stays Finder-accurate between CacheDelete reads.
-    static func projectedAvailable(lastAvailable: Int64, lastFree: Int64, currentFree: Int64) -> Int64 {
-        let lastPurgeable = max(0, lastAvailable - lastFree)
-        return currentFree + lastPurgeable
+    /// Space macOS can reclaim on the startup disk: Finder's available figure
+    /// minus what is free now. Goes through CacheDelete, which can take
+    /// hundreds of milliseconds, so call it off the main thread.
+    static func purgeableSpace() -> Int64? {
+        var url = startupURL
+        url.removeAllCachedResourceValues()
+        guard let values = try? url.resourceValues(forKeys: [
+            .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey,
+        ]), let free = values.volumeAvailableCapacity,
+            let available = values.volumeAvailableCapacityForImportantUsage else { return nil }
+        return max(0, available - Int64(free))
     }
 
     /// Mounted, user-visible volumes other than the startup disk.
@@ -137,21 +101,65 @@ enum SystemStats {
     /// off the main thread. Returns nil when the directory itself can't be read
     /// (e.g. ~/.Trash without Full Disk Access) — that's "unknown", not zero.
     /// Unreadable entries deeper in the tree are skipped.
+    ///
+    /// Uses `getattrlistbulk`, which returns names, types and sizes for many
+    /// entries per system call, because these folders can hold hundreds of
+    /// thousands of files.
     static func directorySize(_ url: URL) -> Int64? {
-        do {
-            _ = try FileManager.default.contentsOfDirectory(atPath: url.path)
-        } catch {
-            return nil
-        }
-        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .isRegularFileKey]
-        guard let enumerator = FileManager.default.enumerator(
-            at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }
-        ) else { return nil }
+        let errorAttribute = attrgroup_t(bitPattern: ATTR_CMN_ERROR)
+        let nameAttribute = attrgroup_t(ATTR_CMN_NAME)
+        let typeAttribute = attrgroup_t(ATTR_CMN_OBJTYPE)
+        let sizeAttribute = attrgroup_t(ATTR_FILE_ALLOCSIZE)
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | errorAttribute | nameAttribute | typeAttribute
+        request.fileattr = sizeAttribute
+
+        let capacity = 128 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 8)
+        defer { buffer.deallocate() }
+
         var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: keys),
-                  values.isRegularFile == true else { continue }
-            total += Int64(values.totalFileAllocatedSize ?? 0)
+        var isRoot = true
+        var pending = [url.path]
+        while let directory = pending.popLast() {
+            // Only the root may be a symlink (e.g. Downloads moved to another disk).
+            let descriptor = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (isRoot ? 0 : O_NOFOLLOW))
+            guard descriptor >= 0 else {
+                if isRoot { return nil }
+                continue
+            }
+            defer { close(descriptor) }
+
+            while true {
+                let count = getattrlistbulk(descriptor, &request, buffer, capacity, 0)
+                if count < 0, isRoot { return nil }
+                guard count > 0 else { break }
+
+                // Each entry is packed as: length, returned attributes, then only
+                // the attributes that were returned, in this order.
+                var entry = buffer
+                for _ in 0..<count {
+                    let returned = entry.loadUnaligned(fromByteOffset: 4, as: attribute_set_t.self)
+                    var field = entry + 4 + MemoryLayout<attribute_set_t>.size
+                    entry += Int(entry.loadUnaligned(as: UInt32.self))
+
+                    if returned.commonattr & errorAttribute != 0 { field += 4 }
+                    guard returned.commonattr & nameAttribute != 0,
+                          returned.commonattr & typeAttribute != 0 else { continue }
+                    let name = field + Int(field.loadUnaligned(as: Int32.self))
+                    field += MemoryLayout<attrreference_t>.size
+                    let type = field.loadUnaligned(as: UInt32.self)
+                    field += 4
+
+                    if type == VDIR.rawValue {
+                        pending.append(directory + "/" + String(cString: name.assumingMemoryBound(to: CChar.self)))
+                    } else if type == VREG.rawValue, returned.fileattr & sizeAttribute != 0 {
+                        total += field.loadUnaligned(as: Int64.self)
+                    }
+                }
+            }
+            isRoot = false
         }
         return total
     }
@@ -163,12 +171,12 @@ enum SystemStats {
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
         let result = withUnsafeMutablePointer(to: &stats) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
         var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
+        host_page_size(host, &pageSize)
         let appPages = UInt64(stats.internal_page_count) - min(UInt64(stats.internal_page_count), UInt64(stats.purgeable_count))
         let pages = appPages + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)
         return (pages * UInt64(pageSize), ProcessInfo.processInfo.physicalMemory)
@@ -181,7 +189,7 @@ enum SystemStats {
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride)
         let result = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+                host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }

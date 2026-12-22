@@ -38,42 +38,6 @@ final class DiskInfoTests: XCTestCase {
     }
 }
 
-final class DiskSamplingTests: XCTestCase {
-    func testImportantUsageRefreshesWhenCacheIsEmpty() {
-        XCTAssertTrue(SystemStats.shouldRefreshImportantUsage(lastRefreshed: nil, now: Date(), interval: 10))
-    }
-
-    func testImportantUsageWaitsOutTheInterval() {
-        let now = Date()
-        XCTAssertFalse(SystemStats.shouldRefreshImportantUsage(
-            lastRefreshed: now.addingTimeInterval(-9),
-            now: now,
-            interval: 10
-        ))
-        XCTAssertTrue(SystemStats.shouldRefreshImportantUsage(
-            lastRefreshed: now.addingTimeInterval(-10),
-            now: now,
-            interval: 10
-        ))
-    }
-
-    func testProjectedAvailableCarriesPurgeableForward() {
-        // 400 available, 300 free → 100 purgeable. Free drops by 50; available should follow.
-        XCTAssertEqual(
-            SystemStats.projectedAvailable(lastAvailable: 400, lastFree: 300, currentFree: 250),
-            350
-        )
-    }
-
-    func testProjectedAvailableNeverDropsBelowCurrentFree() {
-        // Cache said available < free (odd snapshot); still report at least current free.
-        XCTAssertEqual(
-            SystemStats.projectedAvailable(lastAvailable: 100, lastFree: 200, currentFree: 180),
-            180
-        )
-    }
-}
-
 final class VolumeInfoTests: XCTestCase {
     func testEquatableComparesAllFields() {
         let url = URL(fileURLWithPath: "/Volumes/Test")
@@ -88,10 +52,10 @@ final class VolumeInfoTests: XCTestCase {
 
 final class SystemStatsLiveTests: XCTestCase {
     func testDiskReturnsPlausibleValues() throws {
-        let disk = try XCTUnwrap(SystemStats.disk())
-        XCTAssertGreaterThan(disk.total, 0)
-        XCTAssertGreaterThan(disk.available, 0)
-        // No upper bound: important-usage capacity can briefly exceed total.
+        let volume = try XCTUnwrap(SystemStats.startupVolume())
+        XCTAssertGreaterThan(volume.total, 0)
+        XCTAssertGreaterThan(volume.free, 0)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(SystemStats.purgeableSpace()), 0)
     }
 
     func testMemoryReturnsPlausibleValues() throws {
@@ -136,6 +100,43 @@ final class SystemStatsLiveTests: XCTestCase {
         let size = try XCTUnwrap(SystemStats.directorySize(dir))
         // Allocated size is at least the logical bytes written.
         XCTAssertGreaterThanOrEqual(size, 30_000)
+    }
+
+    func testDirectorySizeMatchesFileSystemBlocks() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("storagebar-test-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let root = dir.appendingPathComponent("root")
+        let outside = dir.appendingPathComponent("outside")
+        let nested = root.appendingPathComponent("a/ünïcødé 📁/c")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        // More entries than one getattrlistbulk buffer holds.
+        var files = (0..<3_000).map { root.appendingPathComponent("file-\($0)-\(String(repeating: "x", count: 60))") }
+        files.append(nested.appendingPathComponent("deep.bin"))
+        files.append(root.appendingPathComponent(".hidden"))
+        for file in files { try Data(repeating: 7, count: 5_000).write(to: file) }
+        try Data(count: 0).write(to: root.appendingPathComponent("empty"))
+
+        // Links inside the tree must not be followed.
+        try Data(repeating: 7, count: 1_000_000).write(to: outside.appendingPathComponent("big.bin"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("dir-link"), withDestinationURL: outside)
+        try fm.createSymbolicLink(
+            at: root.appendingPathComponent("file-link"),
+            withDestinationURL: outside.appendingPathComponent("big.bin")
+        )
+
+        let expected = try files.reduce(Int64(0)) { sum, file in
+            var info = stat()
+            guard lstat(file.path, &info) == 0 else { throw POSIXError(.EIO) }
+            return sum + Int64(info.st_blocks) * 512
+        }
+        XCTAssertEqual(SystemStats.directorySize(root), expected)
+
+        let link = dir.appendingPathComponent("root-link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: root)
+        XCTAssertEqual(SystemStats.directorySize(link), expected, "A symlinked root is followed")
     }
 }
 
