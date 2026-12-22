@@ -10,23 +10,30 @@ final class StatusBarAppearanceTests: XCTestCase {
     }
 
     func testTemplateImageIsMarkedAsTemplate() {
-        let image = StatusBarAppearance.templateImage()
+        let image = StatusBarAppearance.image(for: .normal)
         XCTAssertNotNil(image)
         XCTAssertEqual(image?.isTemplate, true)
     }
 
     func testWarningImageIsOrangeRatherThanBlack() throws {
         try assertColoredImage(
-            StatusBarAppearance.coloredImage(color: .systemOrange),
+            StatusBarAppearance.image(for: .warning),
             matches: .systemOrange
         )
     }
 
     func testCriticalImageIsRedRatherThanBlack() throws {
         try assertColoredImage(
-            StatusBarAppearance.coloredImage(color: .systemRed),
+            StatusBarAppearance.image(for: .critical),
             matches: .systemRed
         )
+    }
+
+    func testWarningImageKeepsNormalSize() {
+        let normal = StatusBarAppearance.image(for: .normal)?.size
+        XCTAssertNotNil(normal)
+        XCTAssertEqual(StatusBarAppearance.image(for: .warning)?.size, normal)
+        XCTAssertEqual(StatusBarAppearance.image(for: .critical)?.size, normal)
     }
 
     func testAttributedTitleUsesWarningColor() {

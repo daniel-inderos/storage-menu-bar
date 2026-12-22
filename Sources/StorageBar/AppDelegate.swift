@@ -6,6 +6,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var timer: Timer?
+    private let diskSampler = DiskSampler()
+    /// Reasons nobody can see the menu bar right now; the timer runs only when empty.
+    private var pauseReasons: Set<PauseReason> = []
+
+    private enum PauseReason {
+        case displayAsleep
+        case sessionInactive
+    }
 
     // Storage section
     private let volumeItem = NSMenuItem()
@@ -57,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = StatusBarAppearance.templateImage()
+            button.image = StatusBarAppearance.image(for: .normal)
             button.imagePosition = .imageLeading
             button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         }
@@ -76,8 +84,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Prime the CPU tick baseline so the first real refresh has a delta.
         _ = SystemStats.cpuUsage()
-        refreshAll()
+        diskSampler.onUpdate = { [weak self] in self?.refreshStatusBar() }
+        refreshStatusBar()
+        // Enumerate now so the Volumes row is ready when the menu first opens.
+        // Every other row is filled in by menuWillOpen.
+        refreshVolumes()
         startTimer()
+        observeVisibility()
 
         // Hidden flag used by tooling: opens the menu, captures it to a PNG, and exits.
         // Capturing our own window doesn't require screen recording permission.
@@ -93,6 +106,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.statusItem.button?.performClick(nil)
             }
         }
+    }
+
+    private func observeVisibility() {
+        let center = NSWorkspace.shared.notificationCenter
+        func observe(_ name: Notification.Name, _ handler: @escaping (AppDelegate) -> Void) {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if let self { handler(self) }
+            }
+        }
+        observe(NSWorkspace.screensDidSleepNotification) { $0.pause(.displayAsleep) }
+        observe(NSWorkspace.screensDidWakeNotification) { $0.resume(.displayAsleep) }
+        observe(NSWorkspace.sessionDidResignActiveNotification) { $0.pause(.sessionInactive) }
+        observe(NSWorkspace.sessionDidBecomeActiveNotification) { $0.resume(.sessionInactive) }
+    }
+
+    private func pause(_ reason: PauseReason) {
+        pauseReasons.insert(reason)
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func resume(_ reason: PauseReason) {
+        guard pauseReasons.remove(reason) != nil, pauseReasons.isEmpty else { return }
+        refreshStatusBar()
+        startTimer()
     }
 
     private func startTimer() {
@@ -302,8 +340,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         aboutItem.toolTip = "Opens the StorageBar GitHub page"
         settingsMenu.addItem(.separator())
         settingsMenu.addItem(aboutItem)
-
-        updateSettingsChecks()
     }
 
     private func updateSettingsChecks() {
@@ -335,18 +371,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The only work needed while the menu is closed: the status-bar title
     /// and the low-space warning both derive from the startup disk alone.
-    private func refreshStatusBar(refreshImportantUsage: Bool = false) {
-        if let disk = SystemStats.disk(refreshImportantUsage: refreshImportantUsage) {
+    private func refreshStatusBar(forcePurgeableRead: Bool = false) {
+        switch diskSampler.sample(forcePurgeableRead: forcePurgeableRead) {
+        case .pending:
+            break
+        case .unavailable:
+            setStatus(title: " –", severity: .normal)
+        case .ready(let disk):
             updateStatusButton(with: disk)
             checkLowSpace(disk)
-            updateStorageItems(with: disk)
-        } else {
-            statusItem.button?.title = " –"
+            if isMenuOpen { updateStorageItems(with: disk) }
         }
     }
 
-    private func refreshAll(refreshImportantUsage: Bool = false) {
-        refreshStatusBar(refreshImportantUsage: refreshImportantUsage)
+    private func refreshAll(forcePurgeableRead: Bool = false) {
+        refreshStatusBar(forcePurgeableRead: forcePurgeableRead)
 
         refreshVolumes()
 
@@ -365,15 +404,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatusButton(with disk: DiskInfo) {
-        guard let button = statusItem.button else { return }
-        let title = StatusPresentation.title(for: disk, display: Prefs.display)
-        let severity = StatusPresentation.severity(
-            forAvailableBytes: disk.available,
-            warnBelowGB: Prefs.warnBelowGB
+        setStatus(
+            title: StatusPresentation.title(for: disk, display: Prefs.display),
+            severity: StatusPresentation.severity(
+                forAvailableBytes: disk.available,
+                warnBelowGB: Prefs.warnBelowGB
+            )
         )
-        if lastStatusTitle == title, lastStatusSeverity == severity {
-            return
-        }
+    }
+
+    private func setStatus(title: String, severity: StatusPresentation.Severity) {
+        guard let button = statusItem.button,
+              title != lastStatusTitle || severity != lastStatusSeverity else { return }
         lastStatusTitle = title
         lastStatusSeverity = severity
         StatusBarAppearance.apply(to: button, title: title, severity: severity)
@@ -539,7 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         if menu === self.menu {
             isMenuOpen = true
-            refreshAll(refreshImportantUsage: true)
+            refreshAll(forcePurgeableRead: true)
         } else if menu === reclaimMenu {
             scanReclaimTargetsIfStale()
         } else if menu === settingsMenu {
@@ -558,7 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func refreshClicked() {
         reclaimScanner.invalidateCache()
         lastVolumeEnumeration = nil
-        refreshAll(refreshImportantUsage: true)
+        refreshAll(forcePurgeableRead: true)
     }
 
     @objc private func revealTarget(_ sender: NSMenuItem) {
